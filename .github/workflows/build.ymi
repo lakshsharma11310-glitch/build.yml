@@ -1,0 +1,274 @@
+name: Build MyPanel APK
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: '17' }
+      - uses: gradle/actions/setup-gradle@v4
+        with: { gradle-version: '8.9' }
+      - name: Write source
+        run: |
+          J=app/src/main/java/com/mypanel
+          mkdir -p $J app/src/main/res/xml
+          cat > settings.gradle <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          include ':app'
+          EOF
+          cat > app/build.gradle <<'EOF'
+          plugins { id 'com.android.application' version '8.7.3' }
+          android {
+            namespace 'com.mypanel'
+            compileSdk 35
+            defaultConfig { applicationId 'com.mypanel'; minSdk 30; targetSdk 35; versionCode 2; versionName '2.0' }
+            compileOptions { sourceCompatibility JavaVersion.VERSION_17; targetCompatibility JavaVersion.VERSION_17 }
+          }
+          EOF
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+            <uses-permission android:name="android.permission.WRITE_SETTINGS"/>
+            <application android:label="MyPanel">
+              <activity android:name=".MainActivity" android:exported="true">
+                <intent-filter><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent-filter>
+              </activity>
+              <service android:name=".PanelService" android:exported="true" android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+                <intent-filter><action android:name="android.accessibilityservice.AccessibilityService"/></intent-filter>
+                <meta-data android:name="android.accessibilityservice" android:resource="@xml/acc"/>
+              </service>
+            </application>
+          </manifest>
+          EOF
+          cat > app/src/main/res/xml/acc.xml <<'EOF'
+          <accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
+            android:accessibilityFeedbackType="feedbackGeneric" android:canTakeScreenshot="true"/>
+          EOF
+          cat > $J/MainActivity.java <<'EOF'
+          package com.mypanel;
+          import android.app.Activity;
+          import android.content.Intent;
+          import android.net.Uri;
+          import android.os.Bundle;
+          import android.provider.Settings;
+          import android.widget.*;
+          public class MainActivity extends Activity {
+            protected void onCreate(Bundle state) {
+              super.onCreate(state);
+              LinearLayout box = new LinearLayout(this); box.setOrientation(LinearLayout.VERTICAL);
+              box.setPadding(48, 200, 48, 48);
+              Button a = new Button(this); a.setText("1. Accessibility ON karo");
+              a.setOnClickListener(v -> startActivity(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)));
+              Button b = new Button(this); b.setText("2. Brightness permission do");
+              b.setOnClickListener(v -> startActivity(new Intent(Settings.ACTION_MANAGE_WRITE_SETTINGS, Uri.parse("package:" + getPackageName()))));
+              box.addView(a); box.addView(b); setContentView(box);
+            }
+          }
+          EOF
+          cat > $J/PanelService.java <<'EOF'
+          package com.mypanel;
+          import android.accessibilityservice.AccessibilityService;
+          import android.content.Intent;
+          import android.graphics.*;
+          import android.hardware.camera2.CameraManager;
+          import android.media.AudioManager;
+          import android.provider.Settings;
+          import android.view.*;
+          import android.view.accessibility.AccessibilityEvent;
+          import android.widget.Toast;
+          import java.text.SimpleDateFormat;
+          import java.util.*;
+          import java.util.function.*;
+          public class PanelService extends AccessibilityService {
+            WindowManager wm; View strip; Glass panel; Bitmap bg; boolean torch, busy; float startY;
+            public void onAccessibilityEvent(AccessibilityEvent e) {}
+            public void onInterrupt() {}
+            WindowManager.LayoutParams params(int w, int h) {
+              WindowManager.LayoutParams p = new WindowManager.LayoutParams(w, h,
+                WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
+                  | WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS, PixelFormat.TRANSLUCENT);
+              p.setFitInsetsTypes(0);
+              p.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS;
+              return p;
+            }
+            protected void onServiceConnected() {
+              wm = (WindowManager) getSystemService(WINDOW_SERVICE);
+              strip = new View(this);
+              strip.setOnTouchListener((v, e) -> {
+                if (e.getAction() == MotionEvent.ACTION_DOWN) startY = e.getRawY();
+                else if (e.getRawY() - startY > 40) open();
+                return true;
+              });
+              float d = getResources().getDisplayMetrics().density;
+              WindowManager.LayoutParams p = params(getResources().getDisplayMetrics().widthPixels / 2, (int) (36 * d));
+              p.gravity = Gravity.TOP | Gravity.END;
+              wm.addView(strip, p);
+            }
+            public void onDestroy() {
+              close(); if (strip != null) wm.removeView(strip); super.onDestroy();
+            }
+            Bitmap scale(Bitmap b, int w, int h) { return Bitmap.createScaledBitmap(b, w, h, true); }
+            void open() {
+              if (busy || panel != null) return;
+              busy = true;
+              takeScreenshot(Display.DEFAULT_DISPLAY, getMainExecutor(), new TakeScreenshotCallback() {
+                public void onSuccess(ScreenshotResult r) {
+                  Bitmap b = Bitmap.wrapHardwareBuffer(r.getHardwareBuffer(), r.getColorSpace()).copy(Bitmap.Config.ARGB_8888, false);
+                  r.getHardwareBuffer().close();
+                  int w = b.getWidth(), h = b.getHeight();
+                  bg = scale(scale(scale(b, w / 4, h / 4), w / 16, h / 16), w / 4, h / 4);
+                  show();
+                }
+                public void onFailure(int code) { bg = null; show(); }
+              });
+            }
+            void show() {
+              busy = false; panel = new Glass(); wm.addView(panel, params(-1, -1));
+              panel.setAlpha(0); panel.setTranslationY(-60);
+              panel.animate().alpha(1).translationY(0).setDuration(220);
+            }
+            void close() { if (panel != null) { wm.removeView(panel); panel = null; } }
+            void toast() { Toast.makeText(this, "Yeh nahi chala, permission check karo", Toast.LENGTH_SHORT).show(); }
+            void go(String action) {
+              close(); startActivity(new Intent(action).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+            }
+            void media(int key) {
+              AudioManager a = (AudioManager) getSystemService(AUDIO_SERVICE);
+              a.dispatchMediaKeyEvent(new KeyEvent(KeyEvent.ACTION_DOWN, key));
+              a.dispatchMediaKeyEvent(new KeyEvent(KeyEvent.ACTION_UP, key));
+            }
+            void flash() {
+              try {
+                CameraManager c = (CameraManager) getSystemService(CAMERA_SERVICE);
+                c.setTorchMode(c.getCameraIdList()[0], !torch); torch = !torch;
+              } catch (Exception e) { toast(); }
+            }
+            static class Tile {
+              RectF r; String icon, label; Runnable act; BooleanSupplier on; DoubleSupplier get; Consumer<Float> set;
+            }
+            class Glass extends View {
+              final List<Tile> tiles = new ArrayList<>(); Tile down; float s = 1, downY;
+              final Paint p = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
+              Tile add(float x, float y, float w, float h, String icon, String label, Runnable act) {
+                Tile t = new Tile(); t.r = new RectF(x, y, x + w, y + h);
+                t.icon = icon; t.label = label; t.act = act; tiles.add(t); return t;
+              }
+              void link(float x, float y, float w, float h, String icon, String label, String action) {
+                add(x, y, w, h, icon, label, () -> go(action));
+              }
+              Glass() {
+                super(PanelService.this);
+                AudioManager am = (AudioManager) PanelService.this.getSystemService(AUDIO_SERVICE);
+                link(255, 78, 32, 32, "⚙", "", Settings.ACTION_SETTINGS);
+                add(295, 78, 32, 32, "☰", "", () -> { close(); performGlobalAction(GLOBAL_ACTION_QUICK_SETTINGS); });
+                link(35, 129, 138, 62, "⇅", "Mobile data", Settings.Panel.ACTION_INTERNET_CONNECTIVITY);
+                link(35, 205, 138, 62, "📶", "Wi-Fi", Settings.Panel.ACTION_WIFI);
+                add(187, 129, 138, 138, "♫", "Music", null);
+                add(193, 222, 36, 36, "⏮", "", () -> media(KeyEvent.KEYCODE_MEDIA_PREVIOUS));
+                add(238, 222, 36, 36, "⏯", "", () -> media(KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE));
+                add(283, 222, 36, 36, "⏭", "", () -> media(KeyEvent.KEYCODE_MEDIA_NEXT));
+                link(35, 281, 62, 62, "🖵", "", Settings.ACTION_CAST_SETTINGS);
+                link(111, 281, 62, 62, "◎", "", Settings.ACTION_NFC_SETTINGS);
+                link(35, 357, 138, 62, "📡", "Hotspot", Settings.ACTION_WIRELESS_SETTINGS);
+                Tile b = add(187, 281, 62, 138, "☀", "", null);
+                b.get = () -> Math.min(1, Settings.System.getInt(getContentResolver(), Settings.System.SCREEN_BRIGHTNESS, 128) / 255.0);
+                b.set = v -> {
+                  if (!Settings.System.canWrite(PanelService.this)) return;
+                  Settings.System.putInt(getContentResolver(), Settings.System.SCREEN_BRIGHTNESS_MODE, 0);
+                  Settings.System.putInt(getContentResolver(), Settings.System.SCREEN_BRIGHTNESS, 1 + (int) (v * 254));
+                };
+                int max = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC);
+                Tile vol = add(263, 281, 62, 138, "🔊", "", null);
+                vol.get = () -> am.getStreamVolume(AudioManager.STREAM_MUSIC) / (double) max;
+                vol.set = v -> am.setStreamVolume(AudioManager.STREAM_MUSIC, Math.round(v * max), 0);
+                link(35, 439, 62, 62, "ᛒ", "", Settings.ACTION_BLUETOOTH_SETTINGS);
+                link(111, 439, 62, 62, "📍", "", Settings.ACTION_LOCATION_SOURCE_SETTINGS);
+                add(187, 439, 62, 62, "🔦", "", () -> flash()).on = () -> torch;
+                add(263, 439, 62, 62, "📳", "", () -> am.setRingerMode(am.getRingerMode() == AudioManager.RINGER_MODE_VIBRATE
+                  ? AudioManager.RINGER_MODE_NORMAL : AudioManager.RINGER_MODE_VIBRATE))
+                  .on = () -> am.getRingerMode() == AudioManager.RINGER_MODE_VIBRATE;
+                link(35, 515, 62, 62, "✈", "", Settings.ACTION_AIRPLANE_MODE_SETTINGS);
+                BooleanSupplier rot = () -> Settings.System.getInt(getContentResolver(), Settings.System.ACCELEROMETER_ROTATION, 0) == 1;
+                add(111, 515, 62, 62, "🔄", "", () -> Settings.System.putInt(getContentResolver(),
+                  Settings.System.ACCELEROMETER_ROTATION, rot.getAsBoolean() ? 0 : 1)).on = rot;
+                link(187, 515, 62, 62, "🌙", "", "android.settings.ZEN_MODE_SETTINGS");
+                link(263, 515, 62, 62, "👁", "", Settings.ACTION_NIGHT_DISPLAY_SETTINGS);
+                link(35, 591, 62, 62, "🔋", "", Settings.ACTION_BATTERY_SAVER_SETTINGS);
+                link(111, 591, 62, 62, "◐", "", Settings.ACTION_DISPLAY_SETTINGS);
+                add(187, 591, 62, 62, "✂", "", () -> {
+                  close();
+                  new android.os.Handler(getMainLooper()).postDelayed(() -> performGlobalAction(GLOBAL_ACTION_TAKE_SCREENSHOT), 500);
+                });
+                add(263, 591, 62, 62, "🔒", "", () -> { close(); performGlobalAction(GLOBAL_ACTION_LOCK_SCREEN); });
+              }
+              protected void onDraw(Canvas c) {
+                s = getWidth() / 360f;
+                Rect full = new Rect(0, 0, getWidth(), getHeight());
+                if (bg != null) c.drawBitmap(bg, null, full, p); else c.drawColor(0xFF20242C);
+                c.drawColor(0x55000000);
+                p.setColor(-1); p.setTextAlign(Paint.Align.LEFT); p.setTextSize(16 * s);
+                c.drawText(new SimpleDateFormat("h:mm").format(new Date()), 33 * s, 52 * s, p);
+                c.drawText(new SimpleDateFormat("EEE d MMM").format(new Date()), 33 * s, 98 * s, p);
+                for (Tile t : tiles) glass(c, t, full);
+              }
+              void glass(Canvas c, Tile t, Rect full) {
+                RectF d = new RectF(t.r.left * s, t.r.top * s, t.r.right * s, t.r.bottom * s);
+                float rad = Math.min(31 * s, Math.min(d.width(), d.height()) / 2);
+                c.save();
+                if (t == down && t.set == null && t.act != null) c.scale(0.9f, 0.9f, d.centerX(), d.centerY());
+                Path path = new Path(); path.addRoundRect(d, rad, rad, Path.Direction.CW);
+                c.save(); c.clipPath(path);
+                if (bg != null) {
+                  c.save(); c.scale(1.45f, 1.45f, d.centerX(), d.centerY()); c.drawBitmap(bg, null, full, p); c.restore();
+                  RectF in = new RectF(d); in.inset(7 * s, 7 * s);
+                  Path inner = new Path(); inner.addRoundRect(in, rad - 7 * s, rad - 7 * s, Path.Direction.CW);
+                  c.save(); c.clipPath(inner); c.drawBitmap(bg, null, full, p); c.restore();
+                }
+                c.drawColor(t.on != null && t.on.getAsBoolean() ? 0xB08FB0F0 : 0x28FFFFFF);
+                if (t.get != null) {
+                  p.setColor(0xCCFFFFFF);
+                  c.drawRect(d.left, d.bottom - d.height() * (float) t.get.getAsDouble(), d.right, d.bottom, p);
+                }
+                c.restore();
+                p.setColor(-1); p.setStyle(Paint.Style.STROKE); p.setStrokeWidth(1.5f * s);
+                p.setShader(new LinearGradient(d.left, d.top, d.right, d.bottom,
+                  new int[]{0xCCFFFFFF, 0x11FFFFFF, 0x77FFFFFF}, null, Shader.TileMode.CLAMP));
+                c.drawRoundRect(d, rad, rad, p);
+                p.setShader(null); p.setStyle(Paint.Style.FILL);
+                p.setColor(t.get != null ? 0xFF667080 : -1); p.setTextAlign(Paint.Align.CENTER);
+                if (t.get != null) {
+                  p.setTextSize(20 * s); c.drawText(t.icon, d.centerX(), d.bottom - 18 * s, p);
+                } else if (t.label.isEmpty()) {
+                  p.setTextSize(21 * s); c.drawText(t.icon, d.centerX(), d.centerY() + 7 * s, p);
+                } else {
+                  float y = d.height() > 100 * s ? d.top + 34 * s : d.centerY() + 5 * s;
+                  p.setTextSize(18 * s); c.drawText(t.icon, d.left + 24 * s, y, p);
+                  p.setTextSize(13 * s); p.setTextAlign(Paint.Align.LEFT); c.drawText(t.label, d.left + 44 * s, y, p);
+                }
+                c.restore();
+              }
+              public boolean onTouchEvent(MotionEvent e) {
+                float x = e.getX() / s, y = e.getY() / s;
+                int a = e.getAction();
+                if (a == MotionEvent.ACTION_DOWN) {
+                  down = null; downY = y;
+                  for (Tile t : tiles) if (t.r.contains(x, y)) down = t;
+                }
+                try {
+                  if (down != null && down.set != null && a != MotionEvent.ACTION_CANCEL)
+                    down.set.accept(Math.max(0, Math.min(1, (down.r.bottom - y) / down.r.height())));
+                  if (a == MotionEvent.ACTION_UP) {
+                    Tile t = down; down = null;
+                    if (t == null || (t.set == null && downY - y > 80)) close();
+                    else if (t.act != null && t.r.contains(x, y)) t.act.run();
+                  }
+                } catch (Exception ex) { toast(); }
+                invalidate(); return true;
+              }
+            }
+          }
+          EOF
+      - run: gradle assembleDebug
+      - uses: actions/upload-artifact@v4
+        with: { name: MyPanel-APK, path: app/build/outputs/apk/debug/app-debug.apk }

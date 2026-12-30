@@ -1,0 +1,207 @@
+name: Build MyPanel APK
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: '17' }
+      - uses: gradle/actions/setup-gradle@v4
+        with: { gradle-version: '8.9' }
+      - name: Write source
+        run: |
+          J=app/src/main/java/com/mypanel
+          mkdir -p $J app/src/main/res/xml
+          cat > settings.gradle <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          include ':app'
+          EOF
+          cat > app/build.gradle <<'EOF'
+          plugins { id 'com.android.application' version '8.7.3' }
+          android {
+            namespace 'com.mypanel'
+            compileSdk 35
+            defaultConfig { applicationId 'com.mypanel'; minSdk 29; targetSdk 35; versionCode 1; versionName '1.0' }
+            compileOptions { sourceCompatibility JavaVersion.VERSION_17; targetCompatibility JavaVersion.VERSION_17 }
+          }
+          EOF
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+            <uses-permission android:name="android.permission.WRITE_SETTINGS"/>
+            <application android:label="MyPanel">
+              <activity android:name=".MainActivity" android:exported="true">
+                <intent-filter><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent-filter>
+              </activity>
+              <service android:name=".PanelService" android:exported="true" android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+                <intent-filter><action android:name="android.accessibilityservice.AccessibilityService"/></intent-filter>
+                <meta-data android:name="android.accessibilityservice" android:resource="@xml/acc"/>
+              </service>
+            </application>
+          </manifest>
+          EOF
+          cat > app/src/main/res/xml/acc.xml <<'EOF'
+          <accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
+            android:accessibilityFeedbackType="feedbackGeneric" android:canRetrieveWindowContent="false"/>
+          EOF
+          cat > $J/MainActivity.java <<'EOF'
+          package com.mypanel;
+          import android.app.Activity;
+          import android.content.*;
+          import android.net.Uri;
+          import android.os.Bundle;
+          import android.provider.Settings;
+          import android.widget.*;
+          public class MainActivity extends Activity {
+            static final int[] COLORS = {0xFF3B82F6, 0xFF22C55E, 0xFFF97316, 0xFFA855F7};
+            LinearLayout box;
+            void button(String s, Runnable r) {
+              Button b = new Button(this); b.setText(s);
+              b.setOnClickListener(v -> r.run()); box.addView(b);
+            }
+            protected void onCreate(Bundle state) {
+              super.onCreate(state);
+              SharedPreferences p = getSharedPreferences("p", 0);
+              box = new LinearLayout(this); box.setOrientation(LinearLayout.VERTICAL);
+              box.setPadding(48, 200, 48, 48);
+              button("1. Accessibility ON karo", () -> startActivity(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)));
+              button("2. Brightness permission do", () -> startActivity(new Intent(Settings.ACTION_MANAGE_WRITE_SETTINGS, Uri.parse("package:" + getPackageName()))));
+              button("Colour badlo", () -> {
+                int c = (p.getInt("c", 0) + 1) % COLORS.length;
+                p.edit().putInt("c", c).apply();
+                box.setBackgroundColor(COLORS[c]);
+              });
+              TextView t = new TextView(this); t.setText("Panel transparency"); box.addView(t);
+              SeekBar s = new SeekBar(this); s.setMax(155); s.setProgress(p.getInt("a", 220) - 100);
+              s.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+                public void onProgressChanged(SeekBar x, int v, boolean u) { p.edit().putInt("a", v + 100).apply(); }
+                public void onStartTrackingTouch(SeekBar x) {}
+                public void onStopTrackingTouch(SeekBar x) {}
+              });
+              box.addView(s); setContentView(box);
+            }
+          }
+          EOF
+          cat > $J/PanelService.java <<'EOF'
+          package com.mypanel;
+          import android.accessibilityservice.AccessibilityService;
+          import android.content.Intent;
+          import android.graphics.*;
+          import android.graphics.drawable.GradientDrawable;
+          import android.hardware.camera2.CameraManager;
+          import android.media.AudioManager;
+          import android.provider.Settings;
+          import android.view.*;
+          import android.view.accessibility.AccessibilityEvent;
+          import android.widget.*;
+          import java.util.function.Consumer;
+          public class PanelService extends AccessibilityService {
+            WindowManager wm; View handle, panel; boolean torch; int accent;
+            public void onAccessibilityEvent(AccessibilityEvent e) {}
+            public void onInterrupt() {}
+            int dp(int x) { return (int) (x * getResources().getDisplayMetrics().density); }
+            GradientDrawable round(int color) {
+              GradientDrawable g = new GradientDrawable(); g.setColor(color); g.setCornerRadius(dp(22)); return g;
+            }
+            WindowManager.LayoutParams params(int w, int h) {
+              return new WindowManager.LayoutParams(w, h, WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE, PixelFormat.TRANSLUCENT);
+            }
+            protected void onServiceConnected() {
+              wm = (WindowManager) getSystemService(WINDOW_SERVICE);
+              handle = new View(this); handle.setBackground(round(0x99FFFFFF));
+              handle.setOnClickListener(v -> open());
+              WindowManager.LayoutParams p = params(dp(14), dp(80));
+              p.gravity = Gravity.TOP | Gravity.END; p.y = dp(140);
+              wm.addView(handle, p);
+            }
+            public void onDestroy() {
+              close(); if (handle != null) wm.removeView(handle); super.onDestroy();
+            }
+            void close() { if (panel != null) { wm.removeView(panel); panel = null; } }
+            void go(String action) {
+              close(); startActivity(new Intent(action).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+            }
+            TextView tile(String s, boolean on, Runnable r) {
+              TextView t = new TextView(this); t.setText(s); t.setTextColor(-1); t.setGravity(Gravity.CENTER);
+              t.setBackground(round(on ? accent : 0x33FFFFFF)); t.setOnClickListener(v -> r.run()); return t;
+            }
+            void row(LinearLayout card, int h, View... views) {
+              LinearLayout r = new LinearLayout(this);
+              for (View v : views) {
+                LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(0, dp(h), 1);
+                p.setMargins(dp(5), dp(5), dp(5), dp(5)); r.addView(v, p);
+              }
+              card.addView(r);
+            }
+            void media(int key) {
+              AudioManager a = (AudioManager) getSystemService(AUDIO_SERVICE);
+              a.dispatchMediaKeyEvent(new KeyEvent(KeyEvent.ACTION_DOWN, key));
+              a.dispatchMediaKeyEvent(new KeyEvent(KeyEvent.ACTION_UP, key));
+            }
+            void open() {
+              if (panel != null) return;
+              android.content.SharedPreferences pr = getSharedPreferences("p", 0);
+              accent = MainActivity.COLORS[pr.getInt("c", 0)];
+              FrameLayout root = new FrameLayout(this); root.setBackgroundColor(0x77000000);
+              root.setOnClickListener(v -> close());
+              LinearLayout card = new LinearLayout(this); card.setOrientation(LinearLayout.VERTICAL);
+              card.setClickable(true); card.setPadding(dp(10), dp(10), dp(10), dp(10));
+              card.setBackground(round(Color.argb(pr.getInt("a", 220), 25, 25, 32)));
+              row(card, 72, tile("Internet", true, () -> go(Settings.Panel.ACTION_INTERNET_CONNECTIVITY)),
+                tile("Bluetooth", true, () -> go(Settings.ACTION_BLUETOOTH_SETTINGS)));
+              row(card, 56, tile("⏮", false, () -> media(KeyEvent.KEYCODE_MEDIA_PREVIOUS)),
+                tile("⏯", false, () -> media(KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE)),
+                tile("⏭", false, () -> media(KeyEvent.KEYCODE_MEDIA_NEXT)));
+              boolean rot = Settings.System.getInt(getContentResolver(), Settings.System.ACCELEROMETER_ROTATION, 0) == 1;
+              row(card, 64, tile("Torch", torch, () -> {
+                  try {
+                    CameraManager c = (CameraManager) getSystemService(CAMERA_SERVICE);
+                    c.setTorchMode(c.getCameraIdList()[0], !torch); torch = !torch; close(); open();
+                  } catch (Exception e) { Toast.makeText(this, "Torch nahi chala", Toast.LENGTH_SHORT).show(); }
+                }),
+                tile("Rotate", rot, () -> {
+                  if (!Settings.System.canWrite(this)) return;
+                  Settings.System.putInt(getContentResolver(), Settings.System.ACCELEROMETER_ROTATION, rot ? 0 : 1);
+                  close(); open();
+                }),
+                tile("Lock", false, () -> { close(); performGlobalAction(GLOBAL_ACTION_LOCK_SCREEN); }),
+                tile("Shot", false, () -> {
+                  close();
+                  new android.os.Handler(getMainLooper()).postDelayed(() -> performGlobalAction(GLOBAL_ACTION_TAKE_SCREENSHOT), 500);
+                }));
+              AudioManager a = (AudioManager) getSystemService(AUDIO_SERVICE);
+              int max = a.getStreamMaxVolume(AudioManager.STREAM_MUSIC);
+              int bright = Settings.System.getInt(getContentResolver(), Settings.System.SCREEN_BRIGHTNESS, 128);
+              row(card, 160, new Slider("Brightness", Math.min(1f, bright / 255f), v -> {
+                  if (!Settings.System.canWrite(this)) return;
+                  Settings.System.putInt(getContentResolver(), Settings.System.SCREEN_BRIGHTNESS_MODE, 0);
+                  Settings.System.putInt(getContentResolver(), Settings.System.SCREEN_BRIGHTNESS, 1 + (int) (v * 254));
+                }),
+                new Slider("Volume", a.getStreamVolume(AudioManager.STREAM_MUSIC) / (float) max,
+                  v -> a.setStreamVolume(AudioManager.STREAM_MUSIC, Math.round(v * max), 0)));
+              FrameLayout.LayoutParams p = new FrameLayout.LayoutParams(-1, -2);
+              p.setMargins(dp(12), dp(48), dp(12), 0);
+              root.addView(card, p); panel = root; wm.addView(panel, params(-1, -1));
+            }
+            class Slider extends View {
+              final String label; float value; final Consumer<Float> change; final Paint paint = new Paint(1);
+              Slider(String l, float v, Consumer<Float> c) { super(PanelService.this); label = l; value = v; change = c; }
+              protected void onDraw(Canvas c) {
+                Path clip = new Path();
+                clip.addRoundRect(0, 0, getWidth(), getHeight(), dp(22), dp(22), Path.Direction.CW);
+                c.clipPath(clip); c.drawColor(0x33FFFFFF);
+                paint.setColor(accent); c.drawRect(0, getHeight() * (1 - value), getWidth(), getHeight(), paint);
+                paint.setColor(-1); paint.setTextSize(dp(13)); paint.setTextAlign(Paint.Align.CENTER);
+                c.drawText(label, getWidth() / 2f, getHeight() - dp(14), paint);
+              }
+              public boolean onTouchEvent(MotionEvent e) {
+                value = Math.max(0, Math.min(1, 1 - e.getY() / getHeight()));
+                change.accept(value); invalidate(); return true;
+              }
+            }
+          }
+          EOF
+      - run: gradle assembleDebug
+      - uses: actions/upload-artifact@v4
+        with: { name: MyPanel-APK, path: app/build/outputs/apk/debug/app-debug.apk }
